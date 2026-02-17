@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>PiCron - {{.Job.Name}}</title>
+	<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+	<header>
+		<h1><a href="/">PiCron</a></h1>
+		<a href="/logout" class="btn btn-sm">Logout</a>
+	</header>
+
+	<main>
+		<h2>{{.Job.Name}}</h2>
+		<p><code>{{.Job.Expression}}</code> &mdash; {{.Job.Method}} {{.Job.URL}}</p>
+
+		<section class="history">
+			<h3>Execution History</h3>
+			{{if .Executions}}
+			<div class="table-wrap">
+				<table>
+					<thead>
+						<tr>
+							<th>Time</th>
+							<th>Status</th>
+							<th>Duration</th>
+							<th>Response</th>
+							<th>Error</th>
+						</tr>
+					</thead>
+					<tbody>
+					{{range .Executions}}
+						<tr>
+							<td>{{.StartedAt.Format "2006-01-02 15:04:05"}}</td>
+							<td>
+								{{if and (ge .Status 200) (lt .Status 400)}}
+									<span class="badge ok">{{.Status}}</span>
+								{{else if gt .Status 0}}
+									<span class="badge err">{{.Status}}</span>
+								{{else}}
+									<span class="badge err">ERR</span>
+								{{end}}
+							</td>
+							<td>{{.Duration}}ms</td>
+							<td class="resp-cell">{{.Response}}</td>
+							<td class="err-cell">{{.Error}}</td>
+						</tr>
+					{{end}}
+					</tbody>
+				</table>
+			</div>
+			{{else}}
+			<p class="muted">No executions yet.</p>
+			{{end}}
+		</section>
+
+		<a href="/" class="btn">Back</a>
+	</main>
+</body>
+</html>

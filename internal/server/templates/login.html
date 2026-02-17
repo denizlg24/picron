@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>PiCron - Login</title>
+	<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+	<main class="login-page">
+		<form method="POST" action="/login" class="login-form">
+			<h1>PiCron</h1>
+			{{if .}}{{if .Error}}<p class="error">{{.Error}}</p>{{end}}{{end}}
+			<input type="text" name="username" placeholder="Username" required autofocus>
+			<input type="password" name="password" placeholder="Password" required>
+			<button type="submit">Login</button>
+		</form>
+	</main>
+</body>
+</html>

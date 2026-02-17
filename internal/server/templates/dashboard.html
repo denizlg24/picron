@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>PiCron</title>
+	<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+	<header>
+		<h1>PiCron</h1>
+		<a href="/logout" class="btn btn-sm">Logout</a>
+	</header>
+
+	<main>
+		<section class="stats">
+			<div class="stat"><span class="stat-val">{{.Stats.TotalJobs}}</span><span class="stat-lbl">Total</span></div>
+			<div class="stat"><span class="stat-val">{{.Stats.ActiveJobs}}</span><span class="stat-lbl">Active</span></div>
+			<div class="stat"><span class="stat-val">{{.Stats.TotalExecs}}</span><span class="stat-lbl">Runs</span></div>
+			<div class="stat"><span class="stat-val">{{.Stats.FailedExecs24h}}</span><span class="stat-lbl">Failed 24h</span></div>
+		</section>
+
+		<section class="jobs">
+			<h2>Jobs</h2>
+			{{if .Jobs}}
+			<div class="table-wrap">
+				<table>
+					<thead>
+						<tr>
+							<th>Name</th>
+							<th>Schedule</th>
+							<th>URL</th>
+							<th>Last</th>
+							<th>Next</th>
+							<th>Actions</th>
+						</tr>
+					</thead>
+					<tbody>
+					{{range .Jobs}}
+						<tr class="{{if not .Enabled}}disabled{{end}}">
+							<td>{{.Name}}</td>
+							<td><code>{{.Expression}}</code></td>
+							<td class="url-cell" title="{{.Method}} {{.URL}}">{{.Method}} {{.URL}}</td>
+							<td>
+								{{if .LastRun}}
+									<span class="status-dot {{statusClass .LastStatus}}"></span>
+									{{.LastRun.Format "Jan 02 15:04"}}
+								{{else}}
+									<span class="muted">never</span>
+								{{end}}
+							</td>
+							<td>
+								{{if .NextRun}}{{.NextRun.Format "Jan 02 15:04"}}{{else}}<span class="muted">-</span>{{end}}
+							</td>
+							<td class="actions">
+								<form method="POST" action="/jobs/{{.ID}}/trigger" class="inline">
+									<button class="btn btn-sm" title="Run now">Run</button>
+								</form>
+								<form method="POST" action="/jobs/{{.ID}}/toggle" class="inline">
+									<button class="btn btn-sm">{{if .Enabled}}Pause{{else}}Resume{{end}}</button>
+								</form>
+								<a href="/jobs/{{.ID}}/history" class="btn btn-sm">Log</a>
+								<form method="POST" action="/jobs/{{.ID}}/delete" class="inline"
+									onsubmit="return confirm('Delete this job?')">
+									<button class="btn btn-sm btn-danger">Del</button>
+								</form>
+							</td>
+						</tr>
+					{{end}}
+					</tbody>
+				</table>
+			</div>
+			{{else}}
+			<p class="muted">No jobs yet. Create one below.</p>
+			{{end}}
+		</section>
+
+		<section class="add-job">
+			<h2>New Job</h2>
+			<form method="POST" action="/jobs" class="job-form">
+				<div class="form-row">
+					<input name="name" placeholder="Job name" required>
+					<input name="expression" placeholder="*/5 * * * *" required title="Cron expression (min hour dom mon dow)">
+				</div>
+				<div class="form-row">
+					<select name="method">
+						<option>GET</option>
+						<option>POST</option>
+						<option>PUT</option>
+						<option>PATCH</option>
+						<option>DELETE</option>
+					</select>
+					<input name="url" type="url" placeholder="https://example.com/webhook" required class="flex-2">
+				</div>
+				<div class="form-row">
+					<input name="headers" placeholder='{"Content-Type":"application/json"}' class="flex-2">
+					<input name="timeout" type="number" value="30" min="1" max="300" title="Timeout (seconds)">
+				</div>
+				<textarea name="body" placeholder="Request body (optional)" rows="2"></textarea>
+				<button type="submit" class="btn">Create Job</button>
+			</form>
+		</section>
+	</main>
+</body>
+</html>
