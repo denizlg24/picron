@@ -1,6 +1,6 @@
 # PiCron
 
-Self-hosted cron job scheduler. Runs as a single binary. Fires HTTP requests on a schedule.
+Self-hosted cron job scheduler. Runs as a single binary. Fires HTTP requests on a cron schedule or as one-off scheduled jobs at a specific time.
 
 ## Running
 
@@ -266,6 +266,106 @@ Returns up to 50 most recent executions, newest first.
 ```
 
 `status` is `0` and `error` is set when the request failed to send (network error, timeout). Otherwise `status` is the HTTP response code.
+
+---
+
+### Scheduled Jobs (One-Off)
+
+Fire a single HTTP request at a specific future time. Jobs are polled every 30 seconds, so execution may be delayed by up to 30s. Completed/failed/cancelled jobs are automatically pruned after 7 days.
+
+#### `POST /api/schedules`
+
+**Request**
+```json
+{
+  "url": "string",
+  "method": "GET",
+  "headers": { "string": "string" },
+  "body": "string",
+  "timeout": 30,
+  "run_at": "2006-01-02T15:04:05Z"
+}
+```
+
+`url` and `run_at` are required. `run_at` must be RFC3339 format and within 31 days. `method` defaults to `GET`. `timeout` defaults to `30` (seconds). Past times are allowed and will execute on the next poll cycle.
+
+**Response `201`**
+```json
+{
+  "id": "string",
+  "url": "string",
+  "method": "GET",
+  "timeout": 30,
+  "run_at": "2006-01-02T15:04:05Z",
+  "status": "pending",
+  "http_status": 0,
+  "duration_ms": 0,
+  "created_at": "2006-01-02T15:04:05Z"
+}
+```
+
+**Response `400`**
+```json
+{ "error": "url and run_at are required" }
+{ "error": "run_at must be RFC3339 format" }
+{ "error": "run_at must be within 31 days" }
+```
+
+---
+
+#### `GET /api/schedules`
+
+Returns all scheduled jobs, newest first. Optional query param `?status=pending|running|completed|failed|cancelled`.
+
+**Response `200`**
+```json
+[
+  {
+    "id": "string",
+    "url": "string",
+    "method": "GET",
+    "headers": { "string": "string" },
+    "body": "string",
+    "timeout": 30,
+    "run_at": "2006-01-02T15:04:05Z",
+    "status": "completed",
+    "http_status": 200,
+    "response": "string",
+    "duration_ms": 142,
+    "created_at": "2006-01-02T15:04:05Z",
+    "executed_at": "2006-01-02T15:04:05Z"
+  }
+]
+```
+
+---
+
+#### `GET /api/schedules/{id}`
+
+Returns a single scheduled job with full execution result.
+
+**Response `200`** — same schema as list item above
+
+**Response `404`**
+```json
+{ "error": "scheduled job not found" }
+```
+
+---
+
+#### `DELETE /api/schedules/{id}`
+
+Cancels a scheduled job. Only works if status is `pending`.
+
+**Response `200`**
+```json
+{ "status": "cancelled" }
+```
+
+**Response `400`**
+```json
+{ "error": "job not found or not pending" }
+```
 
 ---
 

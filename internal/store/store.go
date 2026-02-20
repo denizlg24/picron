@@ -24,7 +24,7 @@ func New(dbPath string) (*Store, error) {
 		return nil, err
 	}
 
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(wal)&_pragma=synchronous(normal)&_pragma=foreign_keys(on)")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=synchronous(normal)&_pragma=foreign_keys(on)")
 	if err != nil {
 		return nil, err
 	}
@@ -72,6 +72,23 @@ func (s *Store) migrate() error {
 			FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
 		);
 		CREATE INDEX IF NOT EXISTS idx_exec_job ON executions(job_id, started_at DESC);
+		CREATE TABLE IF NOT EXISTS scheduled_jobs (
+			id TEXT PRIMARY KEY,
+			url TEXT NOT NULL,
+			method TEXT NOT NULL DEFAULT 'GET',
+			headers TEXT DEFAULT '{}',
+			body TEXT DEFAULT '',
+			timeout INTEGER DEFAULT 30,
+			run_at DATETIME NOT NULL,
+			status TEXT DEFAULT 'pending',
+			http_status INTEGER DEFAULT 0,
+			response TEXT DEFAULT '',
+			error TEXT DEFAULT '',
+			duration INTEGER DEFAULT 0,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			executed_at DATETIME
+		);
+		CREATE INDEX IF NOT EXISTS idx_sched_pending ON scheduled_jobs(status, run_at);
 	`)
 	return err
 }
@@ -263,11 +280,132 @@ func (s *Store) GetStats() (*models.Stats, error) {
 }
 
 func (s *Store) PruneExecutions(maxAge time.Duration) (int64, error) {
-	result, err := s.db.Exec("DELETE FROM executions WHERE started_at < ?", time.Now().Add(-maxAge))
+	cutoff := time.Now().Add(-maxAge)
+	result, err := s.db.Exec("DELETE FROM executions WHERE started_at < ?", cutoff)
 	if err != nil {
 		return 0, err
 	}
-	return result.RowsAffected()
+	execRows, _ := result.RowsAffected()
+
+	result2, err := s.db.Exec("DELETE FROM scheduled_jobs WHERE status IN ('completed','failed','cancelled') AND created_at < ?", cutoff)
+	if err != nil {
+		return execRows, err
+	}
+	schedRows, _ := result2.RowsAffected()
+	return execRows + schedRows, nil
+}
+
+// Scheduled Jobs
+
+func (s *Store) CreateScheduledJob(j *models.ScheduledJob) error {
+	j.ID = newID()
+	j.CreatedAt = time.Now()
+	j.Status = "pending"
+	if j.Method == "" {
+		j.Method = "GET"
+	}
+	if j.Timeout == 0 {
+		j.Timeout = 30
+	}
+	headers, _ := json.Marshal(j.Headers)
+	_, err := s.db.Exec(`INSERT INTO scheduled_jobs (id, url, method, headers, body, timeout, run_at, status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		j.ID, j.URL, j.Method, string(headers), j.Body, j.Timeout, j.RunAt, j.Status, j.CreatedAt)
+	return err
+}
+
+func (s *Store) GetScheduledJob(id string) (*models.ScheduledJob, error) {
+	j := &models.ScheduledJob{}
+	var headers string
+	var executedAt sql.NullTime
+	err := s.db.QueryRow(`SELECT id, url, method, headers, body, timeout, run_at, status, http_status, response, error, duration, created_at, executed_at
+		FROM scheduled_jobs WHERE id = ?`, id).
+		Scan(&j.ID, &j.URL, &j.Method, &headers, &j.Body, &j.Timeout, &j.RunAt, &j.Status, &j.HTTPStatus, &j.Response, &j.Error, &j.Duration, &j.CreatedAt, &executedAt)
+	if err != nil {
+		return nil, err
+	}
+	json.Unmarshal([]byte(headers), &j.Headers)
+	if executedAt.Valid {
+		j.ExecutedAt = &executedAt.Time
+	}
+	return j, nil
+}
+
+func (s *Store) ListScheduledJobs(status string) ([]models.ScheduledJob, error) {
+	var rows *sql.Rows
+	var err error
+	if status != "" {
+		rows, err = s.db.Query(`SELECT id, url, method, headers, body, timeout, run_at, status, http_status, response, error, duration, created_at, executed_at
+			FROM scheduled_jobs WHERE status = ? ORDER BY run_at DESC`, status)
+	} else {
+		rows, err = s.db.Query(`SELECT id, url, method, headers, body, timeout, run_at, status, http_status, response, error, duration, created_at, executed_at
+			FROM scheduled_jobs ORDER BY run_at DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var jobs []models.ScheduledJob
+	for rows.Next() {
+		var j models.ScheduledJob
+		var headers string
+		var executedAt sql.NullTime
+		if err := rows.Scan(&j.ID, &j.URL, &j.Method, &headers, &j.Body, &j.Timeout, &j.RunAt, &j.Status, &j.HTTPStatus, &j.Response, &j.Error, &j.Duration, &j.CreatedAt, &executedAt); err != nil {
+			return nil, err
+		}
+		json.Unmarshal([]byte(headers), &j.Headers)
+		if executedAt.Valid {
+			j.ExecutedAt = &executedAt.Time
+		}
+		jobs = append(jobs, j)
+	}
+	return jobs, nil
+}
+
+func (s *Store) CancelScheduledJob(id string) error {
+	result, err := s.db.Exec("UPDATE scheduled_jobs SET status = 'cancelled' WHERE id = ? AND status = 'pending'", id)
+	if err != nil {
+		return err
+	}
+	n, _ := result.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (s *Store) PollDueJobs() ([]models.ScheduledJob, error) {
+	rows, err := s.db.Query(`SELECT id, url, method, headers, body, timeout, run_at, status, created_at
+		FROM scheduled_jobs WHERE status = 'pending' AND run_at <= ? ORDER BY run_at`, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var jobs []models.ScheduledJob
+	for rows.Next() {
+		var j models.ScheduledJob
+		var headers string
+		if err := rows.Scan(&j.ID, &j.URL, &j.Method, &headers, &j.Body, &j.Timeout, &j.RunAt, &j.Status, &j.CreatedAt); err != nil {
+			return nil, err
+		}
+		json.Unmarshal([]byte(headers), &j.Headers)
+		jobs = append(jobs, j)
+	}
+	return jobs, nil
+}
+
+func (s *Store) UpdateScheduledJobResult(id, status string, httpStatus int, response, errMsg string, duration int64) error {
+	now := time.Now()
+	_, err := s.db.Exec(`UPDATE scheduled_jobs SET status=?, http_status=?, response=?, error=?, duration=?, executed_at=? WHERE id=?`,
+		status, httpStatus, response, errMsg, duration, now, id)
+	return err
+}
+
+func (s *Store) MarkScheduledJobRunning(id string) error {
+	_, err := s.db.Exec("UPDATE scheduled_jobs SET status = 'running' WHERE id = ? AND status = 'pending'", id)
+	return err
 }
 
 func newID() string {

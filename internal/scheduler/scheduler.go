@@ -17,12 +17,28 @@ import (
 
 const maxResponseBody = 1024
 
+type httpTask struct {
+	URL     string
+	Method  string
+	Headers map[string]string
+	Body    string
+	Timeout int
+}
+
+type httpResult struct {
+	Status   int
+	Response string
+	Error    string
+	Duration int64
+}
+
 type Scheduler struct {
-	cron    *cron.Cron
-	store   *store.Store
-	entries map[string]cron.EntryID
-	client  *http.Client
-	mu      sync.Mutex
+	cron       *cron.Cron
+	store      *store.Store
+	entries    map[string]cron.EntryID
+	client     *http.Client
+	mu         sync.Mutex
+	dispatchCh chan struct{}
 }
 
 func New(s *store.Store) *Scheduler {
@@ -38,6 +54,7 @@ func New(s *store.Store) *Scheduler {
 				MaxConnsPerHost:     5,
 			},
 		},
+		dispatchCh: make(chan struct{}),
 	}
 }
 
@@ -49,9 +66,11 @@ func (sc *Scheduler) Start() {
 			log.Printf("pruned %d old executions", n)
 		}
 	})
+	sc.startDispatcher()
 }
 
 func (sc *Scheduler) Stop() {
+	sc.stopDispatcher()
 	ctx := sc.cron.Stop()
 	<-ctx.Done()
 }
@@ -116,14 +135,10 @@ func (sc *Scheduler) Trigger(j models.Job) {
 	go sc.execute(j)
 }
 
-func (sc *Scheduler) execute(j models.Job) {
+func (sc *Scheduler) doHTTP(task httpTask) httpResult {
 	start := time.Now()
-	exec := &models.Execution{
-		JobID:     j.ID,
-		StartedAt: start,
-	}
 
-	timeout := time.Duration(j.Timeout) * time.Second
+	timeout := time.Duration(task.Timeout) * time.Second
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
@@ -131,40 +146,120 @@ func (sc *Scheduler) execute(j models.Job) {
 	defer cancel()
 
 	var bodyReader io.Reader
-	if j.Body != "" {
-		bodyReader = strings.NewReader(j.Body)
+	if task.Body != "" {
+		bodyReader = strings.NewReader(task.Body)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, j.Method, j.URL, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, task.Method, task.URL, bodyReader)
 	if err != nil {
-		exec.Error = err.Error()
-		sc.store.LogExecution(exec)
-		return
+		return httpResult{Error: err.Error(), Duration: time.Since(start).Milliseconds()}
 	}
 
-	for k, v := range j.Headers {
+	for k, v := range task.Headers {
 		req.Header.Set(k, v)
 	}
 
 	resp, err := sc.client.Do(req)
-	exec.Duration = time.Since(start).Milliseconds()
+	duration := time.Since(start).Milliseconds()
 
 	if err != nil {
-		exec.Error = err.Error()
-		sc.store.LogExecution(exec)
-		log.Printf("job %s failed: %v", j.Name, err)
-		return
+		return httpResult{Error: err.Error(), Duration: duration}
 	}
 	defer resp.Body.Close()
 
-	exec.Status = resp.StatusCode
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
-	exec.Response = string(body)
-
+	result := httpResult{
+		Status:   resp.StatusCode,
+		Response: string(body),
+		Duration: duration,
+	}
 	if resp.StatusCode >= 400 {
-		exec.Error = resp.Status
-		log.Printf("job %s returned %d", j.Name, resp.StatusCode)
+		result.Error = resp.Status
+	}
+	return result
+}
+
+func (sc *Scheduler) execute(j models.Job) {
+	start := time.Now()
+
+	result := sc.doHTTP(httpTask{
+		URL:     j.URL,
+		Method:  j.Method,
+		Headers: j.Headers,
+		Body:    j.Body,
+		Timeout: j.Timeout,
+	})
+
+	exec := &models.Execution{
+		JobID:     j.ID,
+		StartedAt: start,
+		Status:    result.Status,
+		Duration:  result.Duration,
+		Response:  result.Response,
+		Error:     result.Error,
+	}
+
+	if result.Error != "" && result.Status == 0 {
+		log.Printf("job %s failed: %s", j.Name, result.Error)
+	} else if result.Status >= 400 {
+		log.Printf("job %s returned %d", j.Name, result.Status)
 	}
 
 	sc.store.LogExecution(exec)
+}
+
+func (sc *Scheduler) executeScheduled(j models.ScheduledJob) {
+	if err := sc.store.MarkScheduledJobRunning(j.ID); err != nil {
+		return
+	}
+
+	result := sc.doHTTP(httpTask{
+		URL:     j.URL,
+		Method:  j.Method,
+		Headers: j.Headers,
+		Body:    j.Body,
+		Timeout: j.Timeout,
+	})
+
+	status := "completed"
+	if result.Error != "" {
+		status = "failed"
+		log.Printf("scheduled job %s failed: %s", j.ID, result.Error)
+	}
+
+	sc.store.UpdateScheduledJobResult(j.ID, status, result.Status, result.Response, result.Error, result.Duration)
+}
+
+func (sc *Scheduler) startDispatcher() {
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+
+		// Run once immediately on start
+		sc.pollAndExecute()
+
+		for {
+			select {
+			case <-ticker.C:
+				sc.pollAndExecute()
+			case <-sc.dispatchCh:
+				return
+			}
+		}
+	}()
+}
+
+func (sc *Scheduler) pollAndExecute() {
+	jobs, err := sc.store.PollDueJobs()
+	if err != nil {
+		log.Printf("poll scheduled jobs: %v", err)
+		return
+	}
+	for _, j := range jobs {
+		go sc.executeScheduled(j)
+	}
+}
+
+func (sc *Scheduler) stopDispatcher() {
+	close(sc.dispatchCh)
 }

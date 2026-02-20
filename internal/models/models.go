@@ -34,6 +34,23 @@ type Execution struct {
 	StartedAt time.Time `json:"started_at"`
 }
 
+type ScheduledJob struct {
+	ID         string            `json:"id"`
+	URL        string            `json:"url"`
+	Method     string            `json:"method"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Body       string            `json:"body,omitempty"`
+	Timeout    int               `json:"timeout"`
+	RunAt      time.Time         `json:"run_at"`
+	Status     string            `json:"status"`
+	HTTPStatus int               `json:"http_status"`
+	Response   string            `json:"response,omitempty"`
+	Error      string            `json:"error,omitempty"`
+	Duration   int64             `json:"duration_ms"`
+	CreatedAt  time.Time         `json:"created_at"`
+	ExecutedAt *time.Time        `json:"executed_at,omitempty"`
+}
+
 type User struct {
 	ID           string    `json:"id"`
 	Username     string    `json:"username"`

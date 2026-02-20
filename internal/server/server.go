@@ -67,6 +67,12 @@ func New(st *store.Store, sc *scheduler.Scheduler, a *auth.Auth, cfg *config.Con
 	s.mux.HandleFunc("GET /api/jobs/{id}/history", s.apiAuth(s.apiJobHistory))
 	s.mux.HandleFunc("GET /api/stats", s.apiAuth(s.apiGetStats))
 
+	// Scheduled jobs API
+	s.mux.HandleFunc("POST /api/schedules", s.apiAuth(s.apiCreateSchedule))
+	s.mux.HandleFunc("GET /api/schedules", s.apiAuth(s.apiListSchedules))
+	s.mux.HandleFunc("GET /api/schedules/{id}", s.apiAuth(s.apiGetSchedule))
+	s.mux.HandleFunc("DELETE /api/schedules/{id}", s.apiAuth(s.apiCancelSchedule))
+
 	// Web
 	s.mux.HandleFunc("GET /login", s.webLogin)
 	s.mux.HandleFunc("POST /login", s.webLoginSubmit)
