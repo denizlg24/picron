@@ -16,6 +16,18 @@ JWT_SECRET=your-secret ADMIN_USER=admin ADMIN_PASS=yourpass ./picron
 | `ADMIN_USER` | `admin`              | Initial admin username          |
 | `ADMIN_PASS` | `admin`              | Initial admin password          |
 
+Resolver jobs (see below) fetch a bearer with the OAuth `client_credentials` grant. All four are optional; without them resolver runs fail as `resolve_failed` while jobs without a `resolver_url` keep running.
+
+| Variable                           | Description                                                        |
+|------------------------------------|--------------------------------------------------------------------|
+| `PICRON_OAUTH_TOKEN_URL`           | Token endpoint                                                     |
+| `PICRON_OAUTH_CLIENT_ID`           | Client id (sent as HTTP Basic with the secret)                     |
+| `PICRON_OAUTH_CLIENT_SECRET_FILE`  | Path of a file holding the client secret (e.g. systemd `LoadCredential=`), read on each token fetch |
+| `PICRON_OAUTH_RESOURCE`            | Sent as the RFC 8707 `resource` parameter                          |
+| `PICRON_RESOLVER_ORIGIN`           | Scheme+host+port every `resolver_url` must have (e.g. `http://10.0.0.5:3000`). Unset: resolver jobs cannot be created, and stored ones fail as `resolve_failed` |
+
+The token is cached in memory until 30 s before it expires (60 s when the endpoint omits `expires_in`); concurrent runs share one refresh. A failed fetch is cached for 10 s so waiting runs fail fast.
+
 ## Build
 
 ```bash
@@ -266,6 +278,69 @@ Returns up to 50 most recent executions, newest first.
 ```
 
 `status` is `0` and `error` is set when the request failed to send (network error, timeout). Otherwise `status` is the HTTP response code.
+
+---
+
+### Job fields
+
+Every job also carries:
+
+| Field          | Default  | Notes                                                                                   |
+|----------------|----------|-----------------------------------------------------------------------------------------|
+| `timezone`     | `UTC`    | IANA zone the cron expression is evaluated in                                           |
+| `concurrency`  | `allow`  | `skip` drops a tick or trigger that arrives while the job still runs and records it as `skipped`; `allow` runs them in parallel. Only the by-external-id route defaults to `skip` |
+| `retry`        | `{attempts: 0, backoff_ms: 0}` | `attempts` 0..3 extra tries after a failed one; wait is `backoff_ms`, doubling each retry, capped at 10 min |
+| `resolver_url` | none     | Makes this a resolver job; settable only through the by-external-id routes              |
+| `timeout_ms`   | `0`      | Overrides `timeout` (seconds) when positive                                             |
+| `external_id`  | none     | Set only through the by-external-id routes; unique                                      |
+
+`retry` and `timeout_ms` (1000..900000) are bounded the same on every route; `backoff_ms` is 1000..600000 when `attempts` > 0. `POST /api/jobs` and `PUT /api/jobs/{id}` reject `resolver_url`.
+
+`POST /api/jobs` honours `"enabled": false` (a disabled job is stored and not scheduled); omitted means enabled.
+
+`GET /api/jobs?external=1` lists only resolver jobs.
+
+### Resolver jobs
+
+A job with `resolver_url` stores no request. Before each attempt picron `POST`s `{"trigger": "schedule"|"manual", "attempt": n}` to `resolver_url` with `Authorization: Bearer <token>` (nothing is cached between runs) and fires the answer:
+
+```json
+{ "url": "http://…", "method": "POST", "headers": { "…": "…" }, "body": "…" | null, "timeoutMs": 30000 }
+```
+
+- `resolver_url` must have the origin in `PICRON_RESOLVER_ORIGIN`; this is checked on write and again at every fire.
+- Resolver 4xx: the run fails as `resolve_failed`, no retry.
+- Resolver 5xx or a network error, and token failures: a failed attempt, retried per `retry`. If the last attempt failed in the resolve or token step the run's outcome is `resolve_failed`; `failed` means the resolved request itself failed.
+- A resolved `Host` header sets the request's Host.
+- The resolved url, headers and body are never written to SQLite or logs. History keeps status, duration, error, attempt, trigger and the first 2 KB of the response.
+
+### By external id
+
+Behind the same login JWT. `{externalId}` is URL-encoded (it contains slashes).
+
+| Route | Result |
+|-------|--------|
+| `PUT /api/jobs/by-external-id/{externalId}` | Upsert; `201` created, `200` updated. Body `{ name, expression, timezone, enabled, timeout_ms, concurrency, retry: { attempts, backoff_ms }, resolver_url }`; `name`, `expression`, `resolver_url` required |
+| `GET /api/jobs/by-external-id/{externalId}` | The job plus `last_run`, `last_status`, `last_outcome`, `next_run`; `404` if unknown |
+| `DELETE /api/jobs/by-external-id/{externalId}` | `204`, also when it does not exist |
+| `POST /api/jobs/by-external-id/{externalId}/trigger` | `202` started; `409 {"status":"skipped"}` when `concurrency` is `skip` and a run is in progress |
+| `GET /api/jobs/by-external-id/{externalId}/history?limit=50` | Runs, newest first (`limit` counts runs, max 500): `{ id (run id), started_at, duration_ms (summed), status, http_status, error, attempt (attempt count), trigger, response, attempts: [...] }`; the run fields are the final attempt's, `attempts` holds one entry per attempt in order. `status` is `success`, `failed`, `resolve_failed` or `skipped` |
+
+---
+
+### Time zones and DST
+
+Cron is evaluated in the job's `timezone`; the by-external-id route rejects `CRON_TZ=`/`TZ=` in the expression. At a fall-back change a job fires once per wall-clock minute, not twice. At a spring-forward change a fire time inside the skipped hour does not run. `scheduler.DSTGaps(expression, timezone, from, days)` lists those skipped and repeated times.
+
+---
+
+### Metrics
+
+#### `GET /metrics`
+
+Prometheus text format, no auth. Answered only for requests that reach picron directly from loopback, a private range or CGNAT (100.64.0.0/10); anything else, and any request carrying `X-Forwarded-For`, `Forwarded`, `X-Real-Ip`, `Cf-Connecting-Ip` or `Cf-Ray` (i.e. via the tunnel), gets `404`.
+
+`picron_job_runs_total{job,outcome}`, `picron_job_duration_seconds{job}` (histogram), `picron_job_lag_seconds{job}` (histogram, scheduled runs only), `picron_resolve_failures_total{job}`. `job` is the external id, or the job id for jobs without one; never the name. Counters reset on restart.
 
 ---
 

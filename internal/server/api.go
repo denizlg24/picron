@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"picron/internal/models"
+	"picron/internal/scheduler"
 )
 
 func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
@@ -30,7 +31,11 @@ func (s *Server) apiLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiListJobs(w http.ResponseWriter, r *http.Request) {
-	jobs, err := s.store.ListJobsWithStatus()
+	list := s.store.ListJobsWithStatus
+	if r.URL.Query().Get("external") == "1" {
+		list = s.store.ListResolverJobsWithStatus
+	}
+	jobs, err := list()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -42,24 +47,46 @@ func (s *Server) apiListJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiCreateJob(w http.ResponseWriter, r *http.Request) {
-	var job models.Job
-	if err := json.NewDecoder(r.Body).Decode(&job); err != nil {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var req struct {
+		models.Job
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+	job := req.Job
+	if job.ResolverURL != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "resolver_url can only be set through the by-external-id routes"})
 		return
 	}
 	if job.Name == "" || job.Expression == "" || job.URL == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name, expression, and url are required"})
 		return
 	}
-	job.Enabled = true
+	job.Enabled = req.Enabled == nil || *req.Enabled
+	job.ExternalID = nil
+	job.ApplyDefaults()
+	if err := job.Validate(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := scheduler.ValidateSchedule(job.Expression, job.Timezone); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid cron expression: " + err.Error()})
+		return
+	}
 	if err := s.store.CreateJob(&job); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := s.scheduler.Add(job); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid cron expression: " + err.Error()})
-		s.store.DeleteJob(job.ID)
-		return
+	if job.Enabled {
+		if err := s.scheduler.Add(job); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid cron expression: " + err.Error()})
+			s.store.DeleteJob(job.ID)
+			return
+		}
 	}
 	writeJSON(w, http.StatusCreated, job)
 }
@@ -74,6 +101,8 @@ func (s *Server) apiGetJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiUpdateJob(w http.ResponseWriter, r *http.Request) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	id := r.PathValue("id")
 	existing, err := s.store.GetJob(id)
 	if err != nil {
@@ -84,6 +113,10 @@ func (s *Server) apiUpdateJob(w http.ResponseWriter, r *http.Request) {
 	var update models.Job
 	if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+	if update.ResolverURL != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "resolver_url can only be set through the by-external-id routes"})
 		return
 	}
 
@@ -107,6 +140,17 @@ func (s *Server) apiUpdateJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if update.Timeout > 0 {
 		existing.Timeout = update.Timeout
+		existing.TimeoutMs = 0
+	}
+	if update.TimeoutMs != 0 {
+		existing.TimeoutMs = update.TimeoutMs
+	}
+	if update.Retry != (models.Retry{}) {
+		existing.Retry = update.Retry
+	}
+	if err := existing.Validate(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 	existing.Enabled = update.Enabled
 
@@ -128,6 +172,8 @@ func (s *Server) apiUpdateJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiDeleteJob(w http.ResponseWriter, r *http.Request) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	id := r.PathValue("id")
 	s.scheduler.Remove(id)
 	if err := s.store.DeleteJob(id); err != nil {
@@ -143,7 +189,10 @@ func (s *Server) apiTriggerJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "job not found"})
 		return
 	}
-	s.scheduler.Trigger(*job)
+	if !s.scheduler.Trigger(*job) {
+		writeJSON(w, http.StatusConflict, map[string]string{"status": "skipped"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "triggered"})
 }
 

@@ -2,9 +2,8 @@ package scheduler
 
 import (
 	"context"
-	"io"
+	"fmt"
 	"log"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -15,46 +14,38 @@ import (
 	"picron/internal/store"
 )
 
-const maxResponseBody = 1024
-
-type httpTask struct {
-	URL     string
-	Method  string
-	Headers map[string]string
-	Body    string
-	Timeout int
-}
-
-type httpResult struct {
-	Status   int
-	Response string
-	Error    string
-	Duration int64
-}
-
 type Scheduler struct {
 	cron       *cron.Cron
 	store      *store.Store
+	runner     *Runner
 	entries    map[string]cron.EntryID
-	client     *http.Client
 	mu         sync.Mutex
 	dispatchCh chan struct{}
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	runMu    sync.Mutex
+	running  map[string]bool
+	lastWall map[string]string
+	closed   bool
+	wg       sync.WaitGroup
 }
 
-func New(s *store.Store) *Scheduler {
+const shutdownGrace = 30 * time.Second
+
+func New(s *store.Store, runner *Runner) *Scheduler {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Scheduler{
-		cron:  cron.New(),
-		store: s,
-		entries: make(map[string]cron.EntryID),
-		client: &http.Client{
-			Transport: &http.Transport{
-				MaxIdleConns:        10,
-				IdleConnTimeout:     30 * time.Second,
-				DisableKeepAlives:   false,
-				MaxConnsPerHost:     5,
-			},
-		},
+		cron:       cron.New(),
+		store:      s,
+		runner:     runner,
+		entries:    make(map[string]cron.EntryID),
 		dispatchCh: make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
+		running:    make(map[string]bool),
+		lastWall:   make(map[string]string),
 	}
 }
 
@@ -70,9 +61,39 @@ func (sc *Scheduler) Start() {
 }
 
 func (sc *Scheduler) Stop() {
+	sc.runMu.Lock()
+	sc.closed = true
+	sc.runMu.Unlock()
 	sc.stopDispatcher()
-	ctx := sc.cron.Stop()
-	<-ctx.Done()
+	sc.cron.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		sc.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(shutdownGrace):
+		log.Printf("shutdown: runs still active after %s, cancelling", shutdownGrace)
+		sc.cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	sc.cancel()
+}
+
+// track registers a run goroutine; false once Stop has begun.
+func (sc *Scheduler) track() bool {
+	sc.runMu.Lock()
+	defer sc.runMu.Unlock()
+	if sc.closed {
+		return false
+	}
+	sc.wg.Add(1)
+	return true
 }
 
 func (sc *Scheduler) LoadJobs() error {
@@ -91,16 +112,37 @@ func (sc *Scheduler) LoadJobs() error {
 	return nil
 }
 
+// CronSpec prefixes the expression with its time zone unless it already names one.
+func CronSpec(expression, timezone string) string {
+	if strings.HasPrefix(expression, "CRON_TZ=") || strings.HasPrefix(expression, "TZ=") {
+		return expression
+	}
+	if timezone == "" {
+		timezone = models.DefaultTimezone
+	}
+	return "CRON_TZ=" + timezone + " " + expression
+}
+
+// ValidateSchedule checks the expression and zone without scheduling anything.
+func ValidateSchedule(expression, timezone string) error {
+	if _, err := time.LoadLocation(timezone); err != nil {
+		return fmt.Errorf("unknown timezone %q", timezone)
+	}
+	_, err := cron.ParseStandard(CronSpec(expression, timezone))
+	return err
+}
+
 func (sc *Scheduler) Add(j models.Job) error {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 
 	if old, ok := sc.entries[j.ID]; ok {
 		sc.cron.Remove(old)
+		delete(sc.entries, j.ID)
 	}
 
-	entryID, err := sc.cron.AddFunc(j.Expression, func() {
-		sc.execute(j)
+	entryID, err := sc.cron.AddFunc(CronSpec(j.Expression, j.Timezone), func() {
+		sc.tick(j)
 	})
 	if err != nil {
 		return err
@@ -116,6 +158,9 @@ func (sc *Scheduler) Remove(jobID string) {
 		sc.cron.Remove(id)
 		delete(sc.entries, jobID)
 	}
+	sc.runMu.Lock()
+	delete(sc.lastWall, jobID)
+	sc.runMu.Unlock()
 }
 
 func (sc *Scheduler) NextRun(jobID string) *time.Time {
@@ -131,81 +176,98 @@ func (sc *Scheduler) NextRun(jobID string) *time.Time {
 	return nil
 }
 
-func (sc *Scheduler) Trigger(j models.Job) {
-	go sc.execute(j)
+// begin takes the job's run slot. Under concurrency "skip" a held slot records a skipped run and returns false.
+func (sc *Scheduler) begin(j models.Job, trigger string) (release func(), ok bool) {
+	if j.Concurrency != models.ConcurrencySkip {
+		return func() {}, true
+	}
+	sc.runMu.Lock()
+	if sc.running[j.ID] {
+		sc.runMu.Unlock()
+		sc.runner.RecordSkipped(j, trigger)
+		return nil, false
+	}
+	sc.running[j.ID] = true
+	sc.runMu.Unlock()
+	return func() {
+		sc.runMu.Lock()
+		delete(sc.running, j.ID)
+		sc.runMu.Unlock()
+	}, true
 }
 
-func (sc *Scheduler) doHTTP(task httpTask) httpResult {
-	start := time.Now()
-
-	timeout := time.Duration(task.Timeout) * time.Second
-	if timeout == 0 {
-		timeout = 30 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	var bodyReader io.Reader
-	if task.Body != "" {
-		bodyReader = strings.NewReader(task.Body)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, task.Method, task.URL, bodyReader)
-	if err != nil {
-		return httpResult{Error: err.Error(), Duration: time.Since(start).Milliseconds()}
-	}
-
-	for k, v := range task.Headers {
-		req.Header.Set(k, v)
-	}
-
-	resp, err := sc.client.Do(req)
-	duration := time.Since(start).Milliseconds()
-
-	if err != nil {
-		return httpResult{Error: err.Error(), Duration: duration}
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
-	result := httpResult{
-		Status:   resp.StatusCode,
-		Response: string(body),
-		Duration: duration,
-	}
-	if resp.StatusCode >= 400 {
-		result.Error = resp.Status
-	}
-	return result
+// WallMinute names the wall-clock minute of t in its own zone; the zone's repeated hour at
+// a fall-back change yields the same key twice.
+func WallMinute(t time.Time) string {
+	return t.Format("2006-01-02 15:04")
 }
 
-func (sc *Scheduler) execute(j models.Job) {
-	start := time.Now()
-
-	result := sc.doHTTP(httpTask{
-		URL:     j.URL,
-		Method:  j.Method,
-		Headers: j.Headers,
-		Body:    j.Body,
-		Timeout: j.Timeout,
-	})
-
-	exec := &models.Execution{
-		JobID:     j.ID,
-		StartedAt: start,
-		Status:    result.Status,
-		Duration:  result.Duration,
-		Response:  result.Response,
-		Error:     result.Error,
+// firstOfWallMinute is false when the job already fired for this wall-clock minute in its zone.
+func (sc *Scheduler) firstOfWallMinute(j models.Job) bool {
+	loc, err := time.LoadLocation(j.Timezone)
+	if err != nil {
+		return true
 	}
-
-	if result.Error != "" && result.Status == 0 {
-		log.Printf("job %s failed: %s", j.Name, result.Error)
-	} else if result.Status >= 400 {
-		log.Printf("job %s returned %d", j.Name, result.Status)
+	key := WallMinute(sc.runner.Now().In(loc))
+	sc.runMu.Lock()
+	defer sc.runMu.Unlock()
+	if sc.lastWall[j.ID] == key {
+		return false
 	}
+	sc.lastWall[j.ID] = key
+	return true
+}
 
-	sc.store.LogExecution(exec)
+func (sc *Scheduler) tick(j models.Job) {
+	if !sc.track() {
+		return
+	}
+	defer sc.wg.Done()
+	if !sc.firstOfWallMinute(j) {
+		log.Printf("job %s: duplicate wall-clock minute in %s, not fired", j.Name, j.Timezone)
+		return
+	}
+	release, ok := sc.begin(j, models.TriggerSchedule)
+	if !ok {
+		return
+	}
+	defer release()
+	if lag, ok := sc.lag(j.ID); ok {
+		sc.runner.Metrics.ObserveLag(j.MetricLabel(), lag.Seconds())
+	}
+	sc.runner.Run(sc.ctx, j, models.TriggerSchedule)
+}
+
+func (sc *Scheduler) lag(jobID string) (time.Duration, bool) {
+	sc.mu.Lock()
+	id, ok := sc.entries[jobID]
+	sc.mu.Unlock()
+	if !ok {
+		return 0, false
+	}
+	prev := sc.cron.Entry(id).Prev
+	if prev.IsZero() {
+		return 0, false
+	}
+	return sc.runner.Now().Sub(prev), true
+}
+
+// Trigger starts a run now and returns false when concurrency "skip" dropped it.
+func (sc *Scheduler) Trigger(j models.Job) bool {
+	if !sc.track() {
+		return false
+	}
+	release, ok := sc.begin(j, models.TriggerManual)
+	if !ok {
+		sc.wg.Done()
+		return false
+	}
+	go func() {
+		defer sc.wg.Done()
+		defer release()
+		sc.runner.Run(sc.ctx, j, models.TriggerManual)
+	}()
+	return true
 }
 
 func (sc *Scheduler) executeScheduled(j models.ScheduledJob) {
@@ -213,12 +275,13 @@ func (sc *Scheduler) executeScheduled(j models.ScheduledJob) {
 		return
 	}
 
-	result := sc.doHTTP(httpTask{
-		URL:     j.URL,
-		Method:  j.Method,
-		Headers: j.Headers,
-		Body:    j.Body,
-		Timeout: j.Timeout,
+	result := sc.runner.fire(sc.ctx, httpTask{
+		URL:         j.URL,
+		Method:      j.Method,
+		Headers:     j.Headers,
+		Body:        j.Body,
+		Timeout:     time.Duration(j.Timeout) * time.Second,
+		MaxResponse: legacyMaxResponse,
 	})
 
 	status := "completed"
@@ -256,7 +319,13 @@ func (sc *Scheduler) pollAndExecute() {
 		return
 	}
 	for _, j := range jobs {
-		go sc.executeScheduled(j)
+		if !sc.track() {
+			return
+		}
+		go func() {
+			defer sc.wg.Done()
+			sc.executeScheduled(j)
+		}()
 	}
 }
 

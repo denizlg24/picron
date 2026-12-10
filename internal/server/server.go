@@ -7,9 +7,11 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
+	"sync"
 
 	"picron/internal/auth"
 	"picron/internal/config"
+	"picron/internal/metrics"
 	"picron/internal/scheduler"
 	"picron/internal/store"
 )
@@ -27,19 +29,23 @@ type Server struct {
 	cfg       *config.Config
 	tmpl      *template.Template
 	mux       *http.ServeMux
+	metrics   *metrics.Registry
+	// writeMu spans each job write and the scheduler change that follows it.
+	writeMu sync.Mutex
 }
 
 type contextKey string
 
 const claimsKey contextKey = "claims"
 
-func New(st *store.Store, sc *scheduler.Scheduler, a *auth.Auth, cfg *config.Config) *Server {
+func New(st *store.Store, sc *scheduler.Scheduler, a *auth.Auth, cfg *config.Config, m *metrics.Registry) *Server {
 	s := &Server{
 		store:     st,
 		scheduler: sc,
 		auth:      a,
 		cfg:       cfg,
 		mux:       http.NewServeMux(),
+		metrics:   m,
 	}
 
 	s.tmpl = template.Must(template.New("").Funcs(template.FuncMap{
@@ -67,6 +73,8 @@ func New(st *store.Store, sc *scheduler.Scheduler, a *auth.Auth, cfg *config.Con
 	s.mux.HandleFunc("GET /api/jobs/{id}/history", s.apiAuth(s.apiJobHistory))
 	s.mux.HandleFunc("GET /api/stats", s.apiAuth(s.apiGetStats))
 
+	s.mux.HandleFunc("GET /metrics", s.metricsHandler)
+
 	// Scheduled jobs API
 	s.mux.HandleFunc("POST /api/schedules", s.apiAuth(s.apiCreateSchedule))
 	s.mux.HandleFunc("GET /api/schedules", s.apiAuth(s.apiListSchedules))
@@ -91,6 +99,10 @@ func New(st *store.Store, sc *scheduler.Scheduler, a *auth.Auth, cfg *config.Con
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.EscapedPath(), externalPrefix) {
+		s.serveExternal(w, r)
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 

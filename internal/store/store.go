@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -16,7 +19,8 @@ import (
 )
 
 type Store struct {
-	db *sql.DB
+	db       *sql.DB
+	upsertMu sync.Mutex
 }
 
 func New(dbPath string) (*Store, error) {
@@ -24,7 +28,7 @@ func New(dbPath string) (*Store, error) {
 		return nil, err
 	}
 
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=synchronous(normal)&_pragma=foreign_keys(on)")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=synchronous(normal)&_pragma=foreign_keys(on)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +94,74 @@ func (s *Store) migrate() error {
 		);
 		CREATE INDEX IF NOT EXISTS idx_sched_pending ON scheduled_jobs(status, run_at);
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.migrateColumns()
+}
+
+type columnAdd struct {
+	table, name, ddl string
+}
+
+// Additive only: existing rows take the column defaults, nothing is rewritten.
+// Existing jobs keep 'allow' so overlapping runs behave as they always did.
+var columnAdds = []columnAdd{
+	{"jobs", "external_id", "TEXT"},
+	{"jobs", "timezone", "TEXT NOT NULL DEFAULT 'UTC'"},
+	{"jobs", "concurrency", "TEXT NOT NULL DEFAULT 'allow'"},
+	{"jobs", "retry_attempts", "INTEGER NOT NULL DEFAULT 0"},
+	{"jobs", "retry_backoff_ms", "INTEGER NOT NULL DEFAULT 0"},
+	{"jobs", "resolver_url", "TEXT"},
+	{"jobs", "timeout_ms", "INTEGER NOT NULL DEFAULT 0"},
+	{"executions", "attempt", "INTEGER NOT NULL DEFAULT 1"},
+	{"executions", "trigger_kind", "TEXT NOT NULL DEFAULT 'schedule'"},
+	{"executions", "outcome", "TEXT NOT NULL DEFAULT ''"},
+	{"executions", "run_id", "TEXT NOT NULL DEFAULT ''"},
+}
+
+func (s *Store) migrateColumns() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, c := range columnAdds {
+		has, err := columnExists(tx, c.table, c.name)
+		if err != nil {
+			return err
+		}
+		if has {
+			continue
+		}
+		if _, err := tx.Exec("ALTER TABLE " + c.table + " ADD COLUMN " + c.name + " " + c.ddl); err != nil {
+			return fmt.Errorf("add %s.%s: %w", c.table, c.name, err)
+		}
+	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_external_id
+		ON jobs(external_id) WHERE external_id IS NOT NULL`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func columnExists(tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.Query("SELECT name FROM pragma_table_info(?)", table)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func (s *Store) EnsureUser(username, password string, a *auth.Auth) error {
@@ -120,6 +191,49 @@ func (s *Store) GetUser(username string) (*models.User, error) {
 
 // Jobs
 
+const jobColumns = `id, name, expression, url, method, headers, body, enabled, timeout, created_at, updated_at,
+	external_id, timezone, concurrency, retry_attempts, retry_backoff_ms, resolver_url, timeout_ms`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+// jobDest returns scan targets for jobColumns, and a finish func that decodes the staged values into j.
+func jobDest(j *models.Job) ([]any, func()) {
+	var headers string
+	var enabled int
+	var externalID, resolverURL sql.NullString
+	dest := []any{&j.ID, &j.Name, &j.Expression, &j.URL, &j.Method, &headers, &j.Body, &enabled, &j.Timeout,
+		&j.CreatedAt, &j.UpdatedAt, &externalID, &j.Timezone, &j.Concurrency, &j.Retry.Attempts,
+		&j.Retry.BackoffMs, &resolverURL, &j.TimeoutMs}
+	finish := func() {
+		j.Enabled = enabled == 1
+		json.Unmarshal([]byte(headers), &j.Headers)
+		if externalID.Valid {
+			j.ExternalID = &externalID.String
+		}
+		j.ResolverURL = resolverURL.String
+	}
+	return dest, finish
+}
+
+func scanJob(r rowScanner) (*models.Job, error) {
+	j := &models.Job{}
+	dest, finish := jobDest(j)
+	if err := r.Scan(dest...); err != nil {
+		return nil, err
+	}
+	finish()
+	return j, nil
+}
+
+func nullable(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
 func (s *Store) CreateJob(j *models.Job) error {
 	j.ID = newID()
 	j.CreatedAt = time.Now()
@@ -130,35 +244,55 @@ func (s *Store) CreateJob(j *models.Job) error {
 	if j.Timeout == 0 {
 		j.Timeout = 30
 	}
+	j.ApplyDefaults()
 	headers, _ := json.Marshal(j.Headers)
-	_, err := s.db.Exec(`INSERT INTO jobs (id, name, expression, url, method, headers, body, enabled, timeout, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		j.ID, j.Name, j.Expression, j.URL, j.Method, string(headers), j.Body, j.Enabled, j.Timeout, j.CreatedAt, j.UpdatedAt)
+	var externalID any
+	if j.ExternalID != nil {
+		externalID = *j.ExternalID
+	}
+	_, err := s.db.Exec(`INSERT INTO jobs (`+jobColumns+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		j.ID, j.Name, j.Expression, j.URL, j.Method, string(headers), j.Body, j.Enabled, j.Timeout, j.CreatedAt, j.UpdatedAt,
+		externalID, j.Timezone, j.Concurrency, j.Retry.Attempts, j.Retry.BackoffMs, nullable(j.ResolverURL), j.TimeoutMs)
 	return err
 }
 
 func (s *Store) GetJob(id string) (*models.Job, error) {
-	j := &models.Job{}
-	var headers string
-	var enabled int
-	err := s.db.QueryRow(`SELECT id, name, expression, url, method, headers, body, enabled, timeout, created_at, updated_at
-		FROM jobs WHERE id = ?`, id).
-		Scan(&j.ID, &j.Name, &j.Expression, &j.URL, &j.Method, &headers, &j.Body, &enabled, &j.Timeout, &j.CreatedAt, &j.UpdatedAt)
-	if err != nil {
-		return nil, err
-	}
-	j.Enabled = enabled == 1
-	json.Unmarshal([]byte(headers), &j.Headers)
-	return j, nil
+	return scanJob(s.db.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id))
+}
+
+func (s *Store) GetJobByExternalID(externalID string) (*models.Job, error) {
+	return scanJob(s.db.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE external_id = ?`, externalID))
 }
 
 func (s *Store) UpdateJob(j *models.Job) error {
 	j.UpdatedAt = time.Now()
 	headers, _ := json.Marshal(j.Headers)
-	_, err := s.db.Exec(`UPDATE jobs SET name=?, expression=?, url=?, method=?, headers=?, body=?, enabled=?, timeout=?, updated_at=?
+	_, err := s.db.Exec(`UPDATE jobs SET name=?, expression=?, url=?, method=?, headers=?, body=?, enabled=?, timeout=?, updated_at=?,
+		timezone=?, concurrency=?, retry_attempts=?, retry_backoff_ms=?, resolver_url=?, timeout_ms=?
 		WHERE id=?`,
-		j.Name, j.Expression, j.URL, j.Method, string(headers), j.Body, j.Enabled, j.Timeout, j.UpdatedAt, j.ID)
+		j.Name, j.Expression, j.URL, j.Method, string(headers), j.Body, j.Enabled, j.Timeout, j.UpdatedAt,
+		j.Timezone, j.Concurrency, j.Retry.Attempts, j.Retry.BackoffMs, nullable(j.ResolverURL), j.TimeoutMs, j.ID)
 	return err
+}
+
+// UpsertByExternalID creates the job, or replaces every field of the one that owns externalID.
+func (s *Store) UpsertByExternalID(externalID string, j *models.Job) (created bool, err error) {
+	s.upsertMu.Lock()
+	defer s.upsertMu.Unlock()
+
+	j.ExternalID = &externalID
+	existing, err := s.GetJobByExternalID(externalID)
+	if err == sql.ErrNoRows {
+		return true, s.CreateJob(j)
+	}
+	if err != nil {
+		return false, err
+	}
+	j.ID = existing.ID
+	j.CreatedAt = existing.CreatedAt
+	j.ApplyDefaults()
+	return false, s.UpdateJob(j)
 }
 
 func (s *Store) ToggleJob(id string) error {
@@ -172,8 +306,7 @@ func (s *Store) DeleteJob(id string) error {
 }
 
 func (s *Store) ListJobs() ([]models.Job, error) {
-	rows, err := s.db.Query(`SELECT id, name, expression, url, method, headers, body, enabled, timeout, created_at, updated_at
-		FROM jobs ORDER BY name`)
+	rows, err := s.db.Query(`SELECT ` + jobColumns + ` FROM jobs ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -181,47 +314,67 @@ func (s *Store) ListJobs() ([]models.Job, error) {
 
 	var jobs []models.Job
 	for rows.Next() {
-		var j models.Job
-		var headers string
-		var enabled int
-		if err := rows.Scan(&j.ID, &j.Name, &j.Expression, &j.URL, &j.Method, &headers, &j.Body, &enabled, &j.Timeout, &j.CreatedAt, &j.UpdatedAt); err != nil {
+		j, err := scanJob(rows)
+		if err != nil {
 			return nil, err
 		}
-		j.Enabled = enabled == 1
-		json.Unmarshal([]byte(headers), &j.Headers)
-		jobs = append(jobs, j)
+		jobs = append(jobs, *j)
 	}
 	return jobs, nil
 }
 
+func prefixed(prefix, cols string) string {
+	parts := strings.Split(cols, ",")
+	for i, p := range parts {
+		parts[i] = prefix + strings.TrimSpace(p)
+	}
+	return strings.Join(parts, ", ")
+}
+
+const lastExecJoin = `
+	LEFT JOIN executions e ON e.id = (
+		SELECT id FROM executions WHERE job_id = j.id AND outcome != 'skipped' ORDER BY started_at DESC LIMIT 1
+	)`
+
 func (s *Store) ListJobsWithStatus() ([]models.JobView, error) {
-	rows, err := s.db.Query(`
-		SELECT j.id, j.name, j.expression, j.url, j.method, j.headers, j.body, j.enabled, j.timeout, j.created_at, j.updated_at,
-			e.status, e.started_at, e.error
-		FROM jobs j
-		LEFT JOIN executions e ON e.id = (
-			SELECT id FROM executions WHERE job_id = j.id ORDER BY started_at DESC LIMIT 1
-		)
-		ORDER BY j.name`)
+	return s.listViews("", "ORDER BY j.name")
+}
+
+// ListResolverJobsWithStatus lists only jobs that resolve their request at fire time.
+func (s *Store) ListResolverJobsWithStatus() ([]models.JobView, error) {
+	return s.listViews("WHERE j.resolver_url IS NOT NULL", "ORDER BY j.name")
+}
+
+func (s *Store) GetJobViewByExternalID(externalID string) (*models.JobView, error) {
+	views, err := s.listViews("WHERE j.external_id = ?", "", externalID)
+	if err != nil {
+		return nil, err
+	}
+	if len(views) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return &views[0], nil
+}
+
+func (s *Store) listViews(where, order string, args ...any) ([]models.JobView, error) {
+	rows, err := s.db.Query(`SELECT `+prefixed("j.", jobColumns)+`, e.status, e.started_at, e.error, e.outcome
+		FROM jobs j`+lastExecJoin+` `+where+` `+order, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	var views []models.JobView
+	views := []models.JobView{}
 	for rows.Next() {
 		var v models.JobView
-		var headers string
-		var enabled int
+		dest, finish := jobDest(&v.Job)
 		var lastStatus sql.NullInt64
 		var lastRun sql.NullTime
-		var lastErr sql.NullString
-		if err := rows.Scan(&v.ID, &v.Name, &v.Expression, &v.URL, &v.Method, &headers, &v.Body, &enabled,
-			&v.Timeout, &v.CreatedAt, &v.UpdatedAt, &lastStatus, &lastRun, &lastErr); err != nil {
+		var lastErr, lastOutcome sql.NullString
+		if err := rows.Scan(append(dest, &lastStatus, &lastRun, &lastErr, &lastOutcome)...); err != nil {
 			return nil, err
 		}
-		v.Enabled = enabled == 1
-		json.Unmarshal([]byte(headers), &v.Headers)
+		finish()
 		if lastStatus.Valid {
 			s := int(lastStatus.Int64)
 			v.LastStatus = &s
@@ -229,9 +382,8 @@ func (s *Store) ListJobsWithStatus() ([]models.JobView, error) {
 		if lastRun.Valid {
 			v.LastRun = &lastRun.Time
 		}
-		if lastErr.Valid {
-			v.LastError = lastErr.String
-		}
+		v.LastError = lastErr.String
+		v.LastOutcome = lastOutcome.String
 		views = append(views, v)
 	}
 	return views, nil
@@ -241,18 +393,104 @@ func (s *Store) ListJobsWithStatus() ([]models.JobView, error) {
 
 func (s *Store) LogExecution(e *models.Execution) error {
 	e.ID = newID()
-	_, err := s.db.Exec(`INSERT INTO executions (id, job_id, status, duration, response, error, started_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		e.ID, e.JobID, e.Status, e.Duration, e.Response, e.Error, e.StartedAt)
+	if e.Attempt == 0 {
+		e.Attempt = 1
+	}
+	if e.Trigger == "" {
+		e.Trigger = models.TriggerSchedule
+	}
+	if e.RunID == "" {
+		e.RunID = e.ID
+	}
+	_, err := s.db.Exec(`INSERT INTO executions (id, job_id, status, duration, response, error, started_at, attempt, trigger_kind, outcome, run_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.ID, e.JobID, e.Status, e.Duration, e.Response, e.Error, e.StartedAt, e.Attempt, e.Trigger, e.Outcome, e.RunID)
 	return err
+}
+
+// OutcomeOf classifies a row written before outcomes were recorded.
+func OutcomeOf(e models.Execution) string {
+	if e.Outcome != "" {
+		return e.Outcome
+	}
+	if e.Status >= 200 && e.Status < 400 && e.Error == "" {
+		return models.OutcomeSuccess
+	}
+	return models.OutcomeFailed
+}
+
+const runIDExpr = "COALESCE(NULLIF(run_id, ''), id)"
+
+func runOf(e models.Execution) models.Run {
+	return models.Run{
+		ID: e.ID, StartedAt: e.StartedAt, Duration: e.Duration, Status: OutcomeOf(e),
+		HTTPStatus: e.Status, Error: e.Error, Attempt: e.Attempt, Trigger: e.Trigger, Response: e.Response,
+	}
+}
+
+// GetRuns returns the newest runs first, each with its attempts. limit counts runs.
+// A run reports its final attempt's status, error and response, the first attempt's start,
+// and the summed duration.
+func (s *Store) GetRuns(jobID string, limit int) ([]models.Run, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	idRows, err := s.db.Query(`SELECT `+runIDExpr+` AS rid FROM executions WHERE job_id = ?
+		GROUP BY rid ORDER BY MIN(started_at) DESC LIMIT ?`, jobID, limit)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for idRows.Next() {
+		var id string
+		if err := idRows.Scan(&id); err != nil {
+			idRows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	idRows.Close()
+
+	runs := make([]models.Run, 0, len(ids))
+	for _, id := range ids {
+		rows, err := s.db.Query(`SELECT id, job_id, status, duration, response, error, started_at, attempt, trigger_kind, outcome, run_id
+			FROM executions WHERE job_id = ? AND `+runIDExpr+` = ? ORDER BY attempt ASC, started_at ASC`, jobID, id)
+		if err != nil {
+			return nil, err
+		}
+		var attempts []models.Run
+		for rows.Next() {
+			var e models.Execution
+			if err := rows.Scan(&e.ID, &e.JobID, &e.Status, &e.Duration, &e.Response, &e.Error, &e.StartedAt, &e.Attempt, &e.Trigger, &e.Outcome, &e.RunID); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			attempts = append(attempts, runOf(e))
+		}
+		rows.Close()
+		if len(attempts) == 0 {
+			continue
+		}
+		run := attempts[len(attempts)-1]
+		run.ID = id
+		run.StartedAt = attempts[0].StartedAt
+		run.Attempt = len(attempts)
+		run.Duration = 0
+		for _, a := range attempts {
+			run.Duration += a.Duration
+		}
+		run.Attempts = attempts
+		runs = append(runs, run)
+	}
+	return runs, nil
 }
 
 func (s *Store) GetExecutions(jobID string, limit int) ([]models.Execution, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT id, job_id, status, duration, response, error, started_at
-		FROM executions WHERE job_id = ? ORDER BY started_at DESC LIMIT ?`, jobID, limit)
+	rows, err := s.db.Query(`SELECT id, job_id, status, duration, response, error, started_at, attempt, trigger_kind, outcome, run_id
+		FROM executions WHERE job_id = ? ORDER BY started_at DESC, attempt DESC LIMIT ?`, jobID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +499,7 @@ func (s *Store) GetExecutions(jobID string, limit int) ([]models.Execution, erro
 	var execs []models.Execution
 	for rows.Next() {
 		var e models.Execution
-		if err := rows.Scan(&e.ID, &e.JobID, &e.Status, &e.Duration, &e.Response, &e.Error, &e.StartedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.JobID, &e.Status, &e.Duration, &e.Response, &e.Error, &e.StartedAt, &e.Attempt, &e.Trigger, &e.Outcome, &e.RunID); err != nil {
 			return nil, err
 		}
 		execs = append(execs, e)
@@ -274,7 +512,7 @@ func (s *Store) GetStats() (*models.Stats, error) {
 	s.db.QueryRow("SELECT COUNT(*) FROM jobs").Scan(&st.TotalJobs)
 	s.db.QueryRow("SELECT COUNT(*) FROM jobs WHERE enabled = 1").Scan(&st.ActiveJobs)
 	s.db.QueryRow("SELECT COUNT(*) FROM executions").Scan(&st.TotalExecs)
-	s.db.QueryRow("SELECT COUNT(*) FROM executions WHERE (status < 200 OR status >= 400) AND started_at > ?",
+	s.db.QueryRow("SELECT COUNT(*) FROM executions WHERE (status < 200 OR status >= 400) AND outcome != 'skipped' AND started_at > ?",
 		time.Now().Add(-24*time.Hour)).Scan(&st.FailedExecs24h)
 	return st, nil
 }

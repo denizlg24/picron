@@ -11,6 +11,9 @@ import (
 
 	"picron/internal/auth"
 	"picron/internal/config"
+	"picron/internal/metrics"
+	"picron/internal/oauth"
+	"picron/internal/resolver"
 	"picron/internal/scheduler"
 	"picron/internal/server"
 	"picron/internal/store"
@@ -31,14 +34,26 @@ func main() {
 		log.Fatalf("setup user: %v", err)
 	}
 
-	sched := scheduler.New(db)
+	if cfg.ResolverOrigin != "" {
+		if _, err := resolver.NormalizeOrigin(cfg.ResolverOrigin); err != nil {
+			log.Printf("PICRON_RESOLVER_ORIGIN is invalid (%v); resolver jobs are disabled", err)
+			cfg.ResolverOrigin = ""
+		}
+	}
+
+	registry := metrics.New()
+	client := scheduler.NewHTTPClient()
+	tokens := oauth.NewTokenSource(oauth.ConfigFromEnv(os.Getenv), client, time.Now)
+	runner := scheduler.NewRunner(client, &resolver.Client{HTTP: client, Tokens: tokens, Origin: cfg.ResolverOrigin}, db, registry)
+
+	sched := scheduler.New(db, runner)
 	if err := sched.LoadJobs(); err != nil {
 		log.Fatalf("load jobs: %v", err)
 	}
 	sched.Start()
 	defer sched.Stop()
 
-	srv := server.New(db, sched, authenticator, cfg)
+	srv := server.New(db, sched, authenticator, cfg, registry)
 
 	httpSrv := &http.Server{
 		Addr:         ":" + cfg.Port,

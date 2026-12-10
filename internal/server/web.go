@@ -74,6 +74,8 @@ func (s *Server) webDashboard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) webCreateJob(w http.ResponseWriter, r *http.Request) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	timeout, _ := strconv.Atoi(r.FormValue("timeout"))
 	if timeout <= 0 {
 		timeout = 30
@@ -114,6 +116,8 @@ func (s *Server) webCreateJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) webToggleJob(w http.ResponseWriter, r *http.Request) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	id := r.PathValue("id")
 	s.store.ToggleJob(id)
 
@@ -129,6 +133,8 @@ func (s *Server) webToggleJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) webDeleteJob(w http.ResponseWriter, r *http.Request) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	id := r.PathValue("id")
 	s.scheduler.Remove(id)
 	s.store.DeleteJob(id)
